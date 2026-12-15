@@ -8,8 +8,36 @@ from datetime import datetime
 
 import pytz
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 from util.aes_help import encrypt_data, HM_AES_KEY, HM_AES_IV
+
+
+# ===== 网络层加固：统一超时 + 自动重试 =====
+# 原实现所有 requests 调用均无 timeout、无重试，Zepp/Huami 接口偶发
+# Connection reset by peer 会导致整轮刷步失败（且会长时间挂起）。
+DEFAULT_TIMEOUT = (5, 15)  # (连接超时, 读取超时) 秒
+
+
+def _build_session() -> requests.Session:
+    session = requests.Session()
+    retry = Retry(
+        total=3,               # 总重试次数
+        connect=3,             # 连接失败重试
+        read=3,                # 读取失败重试
+        backoff_factor=1,      # 退避 1s/2s/4s
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=frozenset(["GET", "POST"]),  # 刷步 POST 为幂等，可安全重试
+        raise_on_status=False, # 重试耗尽后返回最后一次响应，交给原逻辑判断状态码
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
+_SESSION = _build_session()
 
 
 # 通过账号密码获取access_token和refresh_token 但是refresh_token不知道怎么使用
@@ -39,7 +67,7 @@ def login_access_token(user, password) -> (str | None, str | None):
     cipher_data = encrypt_data(plaintext, HM_AES_KEY, HM_AES_IV)
 
     url1 = 'https://api-user.zepp.com/v2/registrations/tokens'
-    r1 = requests.post(url1, data=cipher_data, headers=headers, allow_redirects=False, timeout=5)
+    r1 = _SESSION.post(url1, data=cipher_data, headers=headers, allow_redirects=False, timeout=DEFAULT_TIMEOUT)
     if r1.status_code != 303:
         return None, "登录异常，status: %d" % r1.status_code
     try:
@@ -127,7 +155,7 @@ def grant_login_tokens(access_token, device_id, is_phone=False) -> (str | None, 
             "source": "com.xiaomi.hm.health:6.14.0:50818",
             "third_name": "email",
         }
-    resp = requests.post(url, data=data, headers=headers).json()
+    resp = _SESSION.post(url, data=data, headers=headers, timeout=DEFAULT_TIMEOUT).json()
     # print("请求客户端登录成功：%s" % json.dumps(resp, ensure_ascii=False, indent=2))  #
     _login_token, _userid, _app_token = None, None, None
     try:
@@ -146,7 +174,7 @@ def grant_login_tokens(access_token, device_id, is_phone=False) -> (str | None, 
 def grant_app_token(login_token: str) -> (str | None, str | None):
     url = f"https://account-cn.huami.com/v1/client/app_tokens?app_name=com.xiaomi.hm.health&dn=api-user.huami.com%2Capi-mifit.huami.com%2Capp-analytics.huami.com&login_token={login_token}"
     headers = {'User-Agent': 'MiFit/5.3.0 (iPhone; iOS 14.7.1; Scale/3.00)'}
-    resp = requests.get(url, headers=headers)
+    resp = _SESSION.get(url, headers=headers, timeout=DEFAULT_TIMEOUT)
     if resp.status_code != 200:
         return None, "请求异常：%d" % resp.status_code
     resp = resp.json()
@@ -195,7 +223,7 @@ def check_app_token(app_token) -> (bool, str | None):
         "lang": "zh_CN",
         "clientid": "428135909242707968"
     }
-    response = requests.get(url, params=params, headers=headers)
+    response = _SESSION.get(url, params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
     if response.status_code != 200:
         return False, "请求异常：%d" % response.status_code
     response = response.json()
@@ -228,7 +256,7 @@ def renew_login_token(login_token) -> (str | None, str | None):
         "appplatform": "android_phone"
     }
 
-    resp = requests.get(url, params=params, headers=headers)
+    resp = _SESSION.get(url, params=params, headers=headers, timeout=DEFAULT_TIMEOUT)
     if resp.status_code != 200:
         return None, "请求异常：%d" % resp.status_code
     resp = resp.json()
@@ -260,7 +288,7 @@ def post_fake_brand_data(step, app_token, userid):
 
     data = f'userid={userid}&last_sync_data_time=1597306380&device_type=0&last_deviceid=DA932FFFFE8816E7&data_json={data_json}'
 
-    response = requests.post(url, data=data, headers=head)
+    response = _SESSION.post(url, data=data, headers=head, timeout=DEFAULT_TIMEOUT)
     if response.status_code != 200:
         return False, "请求修改步数异常：%d" % response.status_code
     response = response.json()
